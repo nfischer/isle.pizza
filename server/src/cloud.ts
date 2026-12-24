@@ -79,6 +79,7 @@ cloud.post("/saves/sync", async (c) => {
 			filename: string;
 			data: string | null;
 			hash: string | null;
+			deleted?: boolean;
 		}>;
 	}>();
 
@@ -91,15 +92,18 @@ cloud.post("/saves/sync", async (c) => {
 	).bind(session.user.id).all<SaveRow>();
 
 	const serverFiles = new Map(existing.results.map((r) => [r.filename, r.data]));
-	const upserts: D1PreparedStatement[] = [];
-	const stmt = c.env.DB.prepare(
+	const batch: D1PreparedStatement[] = [];
+	const upsertStmt = c.env.DB.prepare(
 		"INSERT OR REPLACE INTO user_saves (user_id, filename, data) VALUES (?, ?, ?)"
+	);
+	const deleteStmt = c.env.DB.prepare(
+		"DELETE FROM user_saves WHERE user_id = ? AND filename = ?"
 	);
 
 	const responseFiles = [];
 	const clientFilenames = new Set<string>();
 
-	for (const { filename, data, hash } of body.files) {
+	for (const { filename, data, hash, deleted } of body.files) {
 		if (!VALID_SAVE_FILES.has(filename)) continue;
 		clientFilenames.add(filename);
 		const serverData = serverFiles.get(filename);
@@ -108,9 +112,15 @@ cloud.post("/saves/sync", async (c) => {
 			// Client has dirty data — accept it
 			const buffer = decodeSave(data);
 			if (buffer) {
-				upserts.push(stmt.bind(session.user.id, filename, buffer));
+				batch.push(upsertStmt.bind(session.user.id, filename, buffer));
 				responseFiles.push(confirmEntry(filename, await computeHash(buffer)));
 			}
+		} else if (deleted === true) {
+			// Client deleted this file — remove it from the server
+			if (serverData) {
+				batch.push(deleteStmt.bind(session.user.id, filename));
+			}
+			responseFiles.push({ filename, data: null, hash: null, deleted: true });
 		} else if (serverData) {
 			// Client is clean — send server data only if hashes differ
 			const serverHash = await computeHash(serverData);
@@ -127,7 +137,7 @@ cloud.post("/saves/sync", async (c) => {
 		}
 	}
 
-	if (upserts.length > 0) await c.env.DB.batch(upserts);
+	if (batch.length > 0) await c.env.DB.batch(batch);
 	return c.json({ files: responseFiles });
 });
 
@@ -136,18 +146,24 @@ cloud.post("/saves", async (c) => {
 	const session = c.get("session");
 
 	const body = await c.req.json<{
-		saves: Array<{ filename: string; data: string }>;
+		saves?: Array<{ filename: string; data: string }>;
+		deletes?: string[];
 	}>();
 
-	if (!Array.isArray(body.saves) || body.saves.length === 0) {
+	const files = Array.isArray(body.saves) ? body.saves : [];
+	const deletes = Array.isArray(body.deletes) ? body.deletes : [];
+	if (files.length === 0 && deletes.length === 0) {
 		return c.json({ error: "No files provided" }, 400);
 	}
-	const files = body.saves;
 
 	const batch: D1PreparedStatement[] = [];
 	const hashes: Array<{ filename: string; hash: string }> = [];
-	const stmt = c.env.DB.prepare(
+	const deleted: string[] = [];
+	const upsertStmt = c.env.DB.prepare(
 		"INSERT OR REPLACE INTO user_saves (user_id, filename, data) VALUES (?, ?, ?)"
+	);
+	const deleteStmt = c.env.DB.prepare(
+		"DELETE FROM user_saves WHERE user_id = ? AND filename = ?"
 	);
 
 	for (const save of files) {
@@ -155,15 +171,21 @@ cloud.post("/saves", async (c) => {
 		if (typeof save.data !== "string") continue;
 		const buffer = decodeSave(save.data);
 		if (!buffer) continue;
-		batch.push(stmt.bind(session.user.id, save.filename, buffer));
+		batch.push(upsertStmt.bind(session.user.id, save.filename, buffer));
 		hashes.push({ filename: save.filename, hash: await computeHash(buffer) });
+	}
+
+	for (const filename of deletes) {
+		if (typeof filename !== "string" || !VALID_SAVE_FILES.has(filename)) continue;
+		batch.push(deleteStmt.bind(session.user.id, filename));
+		deleted.push(filename);
 	}
 
 	if (batch.length > 0) {
 		await c.env.DB.batch(batch);
 	}
 
-	return c.json({ ok: true, hashes });
+	return c.json({ ok: true, hashes, deleted });
 });
 
 // Sync config on login

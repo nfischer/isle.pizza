@@ -18,8 +18,9 @@
     import PreviewPanel from './save-editor/PreviewPanel.svelte';
     import { saveEditorState, currentPage, opfsDisabled, savesVersion } from '../stores.js';
     import { getOpfsRoot } from '../core/opfs.js';
+    import { showToast } from '../core/toast.js';
     import {
-        clearPlayersCache, listSaveSlots, loadSaveSlot, updateSaveSlot, updatePlayerName
+        clearPlayersCache, listSaveSlots, loadSaveSlot, updateSaveSlot, updatePlayerName, deletePlayerGame
     } from '../core/savegame/index.js';
     import { ActorNames } from '../core/savegame/constants.js';
     import { launchGame } from '../core/emscripten.js';
@@ -68,7 +69,7 @@
         return new Uint8Array(a.buffer).every((byte, i) => byte === bytes[i]);
     }
 
-    async function loadSlots() {
+    async function loadSlots({ checkCurrent = true } = {}) {
         // While inert, the editor can't accept edits and loses keyboard focus.
         if (editor?.contains(document.activeElement)) refreshFocus = document.activeElement;
         if (saving) {
@@ -88,15 +89,20 @@
             const fresh = await listSaveSlots();
             if (id !== loadId) return;
             loadError = '';
-            const refreshed = fresh[selectedSlot];
-            if (currentSlot && !sameSave(currentSlot, refreshed)) {
-                // A background sync can update a player in place. If a different
-                // player took the slot, make sure the next edit goes to the right one.
-                if (!refreshed?.playerName || refreshed.header.playerId !== currentSlot.header.playerId ||
-                    refreshed.playerName !== currentSlot.playerName) {
-                    selectedSlot = null;
+            if (!checkCurrent) {
+                selectedSlot = null;
+                choosing = false;
+            } else {
+                const refreshed = fresh[selectedSlot];
+                if (currentSlot && !sameSave(currentSlot, refreshed)) {
+                    // A background sync can update a player in place. If a different
+                    // player took the slot, make sure the next edit goes to the right one.
+                    if (!refreshed?.playerName || refreshed.header.playerId !== currentSlot.header.playerId ||
+                        refreshed.playerName !== currentSlot.playerName) {
+                        selectedSlot = null;
+                    }
+                    saveError ||= 'Your saves changed elsewhere. We loaded the latest copies.';
                 }
-                saveError ||= 'Your saves changed elsewhere. We loaded the latest copies.';
             }
             slots = fresh;
             const available = slots.filter(s => s.exists && s.playerName);
@@ -193,6 +199,39 @@
             }
         }
     }
+
+    async function removeSave() {
+        if (!currentSlot || saving || loading || reloadPending || choosing) return false;
+        const slotNumber = currentSlot.slotNumber;
+        saving = true;
+        saveError = '';
+        try {
+            clearPlayersCache();
+            const stored = await loadSaveSlot(slotNumber);
+            if (selectedSlot !== slotNumber || !sameSave(slots[slotNumber], stored)) {
+                reloadPending = true;
+                saveError = 'This save changed elsewhere. Please check it and try again.';
+                return false;
+            }
+            const deleted = await deletePlayerGame(slotNumber);
+            if (!deleted) throw new Error('Save was not deleted');
+            showToast('Save deleted');
+            saving = false;
+            await loadSlots({ checkCurrent: false });
+            return true;
+        } catch (error) {
+            console.error('Save delete failed', error);
+            saveError = 'We couldn’t delete that save. Please try again.';
+            reloadPending = true;
+            return false;
+        } finally {
+            saving = false;
+            if (reloadPending) {
+                reloadPending = false;
+                loadSlots();
+            }
+        }
+    }
 </script>
 
 <div id="save-editor" class="page-content">
@@ -260,7 +299,7 @@
                 </div>
 
                 <div class:hidden={activeTab !== 'Player'}>
-                    <PlayerEditor slot={currentSlot} {saving} onUpdate={change} />
+                    <PlayerEditor slot={currentSlot} {saving} onUpdate={change} onDelete={removeSave} />
                 </div>
                 <div class:hidden={activeTab !== 'Island'}>
                     <ConfigSection id="skycolor" title="Sky Color" openSection={islandSection} toggleSection={toggleIsland}>

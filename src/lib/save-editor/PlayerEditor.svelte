@@ -1,11 +1,15 @@
 <script>
+    import { tick } from 'svelte';
     import ConfigSection from '../config/ConfigSection.svelte';
+    import Modal from '../Modal.svelte';
     import CharacterPortrait from './CharacterPortrait.svelte';
+    import { authSession } from '../../core/auth.js';
     import { Actor, ActorNames } from '../../core/savegame/constants.js';
 
     export let slot;
     export let saving;
     export let onUpdate;
+    export let onDelete = async () => false;
 
     const characters = [Actor.MAMA, Actor.PAPA, Actor.PEPPER, Actor.NICK, Actor.LAURA];
     const letters = [0, 1, 2, 3, 4, 5, 6];
@@ -13,12 +17,21 @@
     let draft = slot.playerName;
     let startedAtFirst = false;
     let openSection = 'player-name';
+    let confirmingDelete = false;
+    let deleting = false;
+    let lastSlotIdentity = `${slot.slotNumber}:${slot.header?.playerId}:${slot.playerName}`;
+
     function toggleSection(id) {
         openSection = openSection === id ? null : id;
     }
 
     // Keep typing responsive while a previous letter is being written.
     $: if (!saving) draft = slot.playerName;
+    $: slotIdentity = `${slot.slotNumber}:${slot.header?.playerId}:${slot.playerName}`;
+    $: if (slotIdentity !== lastSlotIdentity) {
+        lastSlotIdentity = slotIdentity;
+        if (!deleting) confirmingDelete = false;
+    }
 
     function focusLetter(event) {
         if (!fields.includes(event.relatedTarget)) startedAtFirst = false;
@@ -76,6 +89,29 @@
             insert(index, event.data);
         }
     }
+
+    function openConfirm() {
+        if (saving || deleting) return;
+        confirmingDelete = true;
+    }
+
+    function closeConfirm() {
+        if (deleting) return;
+        confirmingDelete = false;
+    }
+
+    async function confirmDelete() {
+        if (deleting || saving) return;
+        deleting = true;
+        const ok = await onDelete();
+        deleting = false;
+        confirmingDelete = false;
+        if (ok) {
+            openSection = 'player-name';
+            await tick();
+            document.querySelector('#save-editor .editor-tab[aria-pressed="true"]')?.focus({ preventScroll: true });
+        }
+    }
 </script>
 
 <ConfigSection id="player-name" title="Name" {openSection} {toggleSection}>
@@ -106,6 +142,29 @@
         {/each}
     </div>
 </ConfigSection>
+<ConfigSection id="player-delete" title="Delete Save" {openSection} {toggleSection}>
+    <div class="delete-save">
+        <p>Permanently remove <strong>{slot.playerName}</strong> from your saved games.</p>
+        <button type="button" class="delete-btn" disabled={saving || deleting} onclick={openConfirm}>
+            Delete save
+        </button>
+    </div>
+</ConfigSection>
+
+{#if confirmingDelete}
+    <Modal title="Delete save" busy={deleting} onClose={closeConfirm}>
+        <h2>Delete {slot.playerName}?</h2>
+        <p>
+            {$authSession
+                ? 'This save will be permanently deleted from this device and your account. You can’t undo this.'
+                : 'This save will be permanently deleted from this device. You can’t undo this.'}
+        </p>
+        <button type="button" class="modal-action danger" disabled={deleting} onclick={confirmDelete}>
+            {deleting ? 'Deleting…' : 'Delete save'}
+        </button>
+        <button type="button" class="modal-action" disabled={deleting} onclick={closeConfirm}>Cancel</button>
+    </Modal>
+{/if}
 
 <style>
     .name-slots, .characters {
@@ -145,6 +204,45 @@
     }
     .characters button:hover { border-color: var(--color-border-light); }
     .characters button[aria-pressed="true"] { border-color: var(--color-primary); }
+    .delete-save {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 12px;
+        padding-top: 4px;
+    }
+    .delete-save p {
+        margin: 0;
+        font-size: 0.9em;
+        line-height: 1.4;
+        color: var(--color-text-medium);
+        text-align: left;
+    }
+    .delete-btn {
+        padding: 8px 16px;
+        background: #ad3232;
+        border: 1px solid #dd5454;
+        border-radius: 6px;
+        color: #fff;
+        font-size: 0.85em;
+        font-weight: bold;
+        cursor: pointer;
+        transition: filter 0.2s, border-color 0.2s;
+    }
+    .delete-btn:hover:not(:disabled) {
+        border-color: var(--color-primary);
+        filter: brightness(1.12);
+    }
+    .delete-btn:active:not(:disabled) { transform: scale(0.98); }
+    .delete-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+    :global(dialog) .modal-action.danger {
+        background: #ad3232;
+        border-color: #dd5454;
+        color: #fff;
+    }
     @media (max-width: 400px) {
         .name-slot { width: 32px; height: 32px; }
     }

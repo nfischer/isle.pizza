@@ -43,18 +43,35 @@ function writeState(key, state) {
 }
 
 function loadSyncState() {
-    const { synced, dirty } = readState(SYNC_STATE_KEY);
-    return { synced: synced || {}, dirty: new Set(Array.isArray(dirty) ? dirty : []) };
+    const { synced, dirty, deleted } = readState(SYNC_STATE_KEY);
+    return {
+        synced: synced || {},
+        dirty: new Set(Array.isArray(dirty) ? dirty : []),
+        deleted: new Set(Array.isArray(deleted) ? deleted : []),
+    };
 }
 
 function saveSyncState(state) {
-    writeState(SYNC_STATE_KEY, { synced: state.synced, dirty: [...state.dirty] });
+    writeState(SYNC_STATE_KEY, {
+        synced: state.synced,
+        dirty: [...state.dirty],
+        deleted: [...state.deleted],
+    });
 }
 
 function markClean(filename, hash) {
     const state = loadSyncState();
     state.dirty.delete(filename);
+    state.deleted.delete(filename);
     state.synced[filename] = hash;
+    saveSyncState(state);
+}
+
+function markDeletedClean(filename) {
+    const state = loadSyncState();
+    state.dirty.delete(filename);
+    state.deleted.delete(filename);
+    delete state.synced[filename];
     saveSyncState(state);
 }
 
@@ -62,6 +79,19 @@ function trackWrite(filename) {
     if (!SAVE_FILES.includes(filename)) return;
     const state = loadSyncState();
     state.dirty.add(filename);
+    state.deleted.delete(filename);
+    saveSyncState(state);
+    if (currentSession) {
+        pendingFiles.add(filename);
+        scheduleSaveUpload();
+    }
+}
+
+function trackDelete(filename) {
+    if (!SAVE_FILES.includes(filename)) return;
+    const state = loadSyncState();
+    state.dirty.delete(filename);
+    state.deleted.add(filename);
     saveSyncState(state);
     if (currentSession) {
         pendingFiles.add(filename);
@@ -133,7 +163,7 @@ export async function initCloudSync() {
             if (uploadTimer) clearTimeout(uploadTimer);
             uploadTimer = null;
             pendingFiles.clear();
-            saveSyncState({ synced: {}, dirty: new Set() });
+            saveSyncState({ synced: {}, dirty: new Set(), deleted: new Set() });
             writeState(CONFIG_STATE_KEY, { configVersion: crypto.randomUUID() });
         }
     });
@@ -152,6 +182,10 @@ export async function initCloudSync() {
 
     window.addEventListener('opfs-save-file-written', (e) => {
         trackWrite(e.detail.filename);
+    });
+
+    window.addEventListener('opfs-save-file-deleted', (e) => {
+        trackDelete(e.detail.filename);
     });
 }
 
@@ -203,11 +237,13 @@ async function syncSaves() {
         const localHash = data ? await hashBuffer(data) : null;
         const syncedHash = syncState.synced[filename] || null;
         const isDirty = localHash !== null && (localHash !== syncedHash || syncState.dirty.has(filename));
+        const isDeleted = localHash === null && syncState.deleted.has(filename);
 
         files.push({
             filename,
             data: isDirty ? arrayBufferToBase64(data) : null,
             hash: localHash,
+            ...(isDeleted ? { deleted: true } : {}),
         });
     }
 
@@ -224,6 +260,11 @@ async function syncSaves() {
         if (owner !== currentSession) return;
         if (pendingFiles.has(local.filename)) continue;
         const serverFile = responseFiles.find(file => file.filename === local.filename);
+        if (local.deleted) {
+            if (serverFile?.deleted) markDeletedClean(local.filename);
+            else unconfirmed = true;
+            continue;
+        }
         if (local.data && serverFile?.hash !== local.hash) {
             unconfirmed = true;
             continue;
@@ -282,17 +323,24 @@ async function flushSaveUpload() {
     if (filenames.length === 0) return;
 
     const saves = [];
+    const deletes = [];
     const root = await getOpfsRoot();
+    const syncState = loadSyncState();
     for (const filename of filenames) {
         const file = await readStoredFile(root, filename);
         const data = await file?.arrayBuffer();
         if (data) {
             saves.push({ filename, data: arrayBufferToBase64(data) });
+        } else if (syncState.deleted.has(filename)) {
+            deletes.push(filename);
         }
     }
 
-    if (saves.length === 0 || owner !== currentSession) return;
-    const { hashes, ok } = await postSync('cloud/saves', { saves });
+    if ((saves.length === 0 && deletes.length === 0) || owner !== currentSession) return;
+    const { hashes, deleted, ok } = await postSync('cloud/saves', {
+        saves,
+        ...(deletes.length ? { deletes } : {}),
+    });
     if (ok !== true || !Array.isArray(hashes)) throw new Error('Save upload not confirmed');
     if (owner !== currentSession) return;
     let unconfirmed = false;
@@ -300,6 +348,10 @@ async function flushSaveUpload() {
         const hash = hashes.find(entry => entry.filename === filename)?.hash;
         if (!hash) unconfirmed = true;
         else if (!pendingFiles.has(filename)) markClean(filename, hash);
+    }
+    for (const filename of deletes) {
+        if (!Array.isArray(deleted) || !deleted.includes(filename)) unconfirmed = true;
+        else if (!pendingFiles.has(filename)) markDeletedClean(filename);
     }
     if (unconfirmed) throw new Error('Some saves were not acknowledged');
 }

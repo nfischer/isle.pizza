@@ -160,6 +160,24 @@ export async function writeTextFile(filename, content, silent = false, toastMsg 
 }
 
 /**
+ * Delete a file from OPFS
+ * @param {string} filename - Name of the file
+ * @returns {Promise<boolean>} - True if deleted or already absent
+ */
+export async function deleteFile(filename) {
+    try {
+        const root = await getOpfsRoot();
+        if (!root) return false;
+        await root.removeEntry(filename);
+        return true;
+    } catch (e) {
+        if (e.name === 'NotFoundError') return true;
+        console.error('Failed to delete file:', e);
+        return false;
+    }
+}
+
+/**
  * List all files in OPFS matching a pattern
  * @param {RegExp} pattern - Regular expression to match filenames
  * @returns {Promise<string[]>} - Array of matching filenames

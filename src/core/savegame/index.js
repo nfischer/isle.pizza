@@ -14,7 +14,7 @@ export * from './constants.js';
 export * from './colorUtils.js';
 
 // Import dependencies
-import { readBinaryFile, writeBinaryFile, fileExists, listFiles } from '../opfs.js';
+import { readBinaryFile, writeBinaryFile, deleteFile, fileExists, listFiles } from '../opfs.js';
 import { parseSaveGame, parsePlayers, createSerializer, createPlayersSerializer } from '../formats/index.js';
 import { getSaveFileName, PLAYERS_FILE, Actor, ActorNames } from './constants.js';
 
@@ -379,4 +379,82 @@ export async function updatePlayerName(playerIndex, newName) {
     }
 
     return success;
+}
+
+/**
+ * Delete a save game from Players.gsi and shift remaining save files
+ * @param {number} playerIndex - Index in Players.gsi (0-8)
+ * @returns {Promise<boolean>} - True if successful
+ */
+export async function deletePlayerGame(playerIndex) {
+    clearPlayersCache();
+    const players = await loadPlayers();
+    if (!players) {
+        console.error('Failed to load Players.gsi');
+        return false;
+    }
+
+    if (!Number.isInteger(playerIndex) || playerIndex < 0 || playerIndex >= players.players.length) {
+        console.error('Invalid player index');
+        return false;
+    }
+
+    // Read all save slots from playerIndex upward before modifying anything so
+    // shifting slots down never reads a file that was already overwritten.
+    const slotCount = 10;
+    const existingBuffers = new Array(slotCount).fill(null);
+    for (let i = playerIndex; i < slotCount; i++) {
+        const fileName = getSaveFileName(i);
+        if (await fileExists(fileName)) {
+            const buffer = await readBinaryFile(fileName);
+            if (!buffer) {
+                console.error(`Failed to read ${fileName}`);
+                return false;
+            }
+            existingBuffers[i] = buffer;
+        }
+    }
+
+    const writtenFiles = [];
+    const deletedFiles = [];
+
+    for (let i = playerIndex; i < slotCount; i++) {
+        const fileName = getSaveFileName(i);
+        const nextBuffer = i + 1 < slotCount ? existingBuffers[i + 1] : null;
+        if (nextBuffer) {
+            if (!await writeBinaryFile(fileName, nextBuffer, true)) {
+                return false;
+            }
+            writtenFiles.push(fileName);
+        } else if (existingBuffers[i] !== null) {
+            if (!await deleteFile(fileName)) {
+                return false;
+            }
+            deletedFiles.push(fileName);
+        }
+    }
+
+    players.players.splice(playerIndex, 1);
+    players.count = players.players.length;
+
+    const buffer = createPlayersSerializer(players).serialize();
+    if (!await writeBinaryFile(PLAYERS_FILE, buffer, true)) {
+        return false;
+    }
+    writtenFiles.push(PLAYERS_FILE);
+
+    clearPlayersCache();
+
+    for (const filename of writtenFiles) {
+        window.dispatchEvent(new CustomEvent('opfs-save-file-written', {
+            detail: { filename }
+        }));
+    }
+    for (const filename of deletedFiles) {
+        window.dispatchEvent(new CustomEvent('opfs-save-file-deleted', {
+            detail: { filename }
+        }));
+    }
+
+    return true;
 }
